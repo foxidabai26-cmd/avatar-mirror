@@ -1,8 +1,107 @@
-﻿# Avatar Mirror (PWA)
+# Avatar Mirror — 手机端实时全身形象替换（PWA）
 
-Upload a full-body photo, then let the person in that photo follow your live body pose through your phone camera.
-Everything runs locally in the browser (MediaPipe Pose + Selfie Multiclass segmentation + TPS image warp).
-Open `index.html` via HTTPS (GitHub Pages). On first load tap "上传/更换照片", then "开启摄像头".
-Requires a phone with a front camera and a modern browser (Chrome / Safari with WebGL + WASM).
+上传一张你想要显示的**全身照片**；用手机前置摄像头对准自己，屏幕里显示的是上传照片里的那个人（还是那张脸、那个发型/头饰、那套衣服、那个肤色），但会跟着真人实时做动作（站姿、抬手、转身、蹲下、歪头等由摄像头姿态驱动）。
 
-Third-party: MediaPipe Tasks Vision (Apache-2.0), pose_landmarker_lite & selfie_multiclass_256x256 models from Google MediaPipe.
+> 仅限本人授权的测试/演示，不要用来冒充他人或做身份欺诈。
+
+## 1. 手机怎么打开（永久链接，电脑不用开机）
+
+- **手机浏览器打开：** https://foxidabai26-cmd.github.io/avatar-mirror/
+- **或扫二维码：** `pwa_qr.png`（用手机相机/微信扫一扫）
+- 这是托管在 GitHub Pages 的 HTTPS 静态站（仓库 `foxidabai26-cmd/avatar-mirror`），**不需要电脑开机、不需要隧道、不会一小时过期**。
+- 之前用的 Pinggy 临时隧道（60 分钟到期后 `ERR_CONNECTION_CLOSED`）和 Cloudflare quick tunnel（DNS 未生效）都弃用了。
+- 打开后等 10–30 秒（首次要从 GitHub 下载约 22 MB 的 AI 模型到手机浏览器；之后浏览器会缓存）。
+- 步骤：
+  1. 点 **📷 上传/更换照片**，选一张正面全身照（要求见下）；
+  2. 等状态变成“照片已就绪（全身 ✓）”；
+  3. 点 **▶ 开启摄像头**，浏览器询问摄像头权限时点“允许”；
+  4. 把手机放在身前/支架上，**人站远一点，让头顶到脚底都进画面**；屏幕里就是上传照片的形象在跟着你做动作；
+  5. **按住看原相机** 可以临时对照真实画面；**镜像**、**骨架** 两个勾选项便于调试；
+  6. 可以添加到主屏幕当 App 用（Android Chrome：菜单 → 安装应用/添加到主屏幕；iOS Safari：分享 → 添加到主屏幕）。
+
+> 手机必须要有可用的前置摄像头。如果“手机没摄像头”是指电脑没摄像头，那现在用手机打开上面链接就行；如果手机本身确实没有摄像头，就只能看静态图，没法做姿态驱动。
+
+## 2. 上传图片要求（很重要）
+
+这个算法不是生成模型，而是**把上传照片的像素按你的姿态做 2D 变形**，所以照片质量直接决定效果：
+
+**必须是：**
+- **单人**、**正面**、**全身**——从头顶/头发到脚底/鞋子完整入镜，不裁头顶、不裁脚；
+- 站直、双臂自然略微离开身体（A 字站姿最好），双腿略分开，不要交叉腿、不要手插兜/抱胸；
+- 纯色或干净的背景；光线均匀、无强阴影；**不要逆光**；尽量不要有家具遮挡；
+- 分辨率越高越好（建议 ≥ 720×1280，竖图/横图都可以，程序会按最长边 540 处理）；
+- 脸要正对镜头、五官清晰（不能侧脸、不能戴口罩/墨镜）；
+- 衣服和背景颜色有一定反差（纯白背景 + 白衣服分割容易丢边）。
+
+**不要：**
+- 多人合照（程序只会用检测到的第一个人）；
+- 半身/坐姿/蹲姿/跳跃/躺姿/自拍大头照；
+- 有遮挡（包、栏杆、别人的手）、镜像自拍、模糊、过暗；
+- 大幅度的透视/广角变形（低机位仰拍等）。
+
+**对测试动作的要求：**
+- 手机固定，别手持晃动（手持会影响姿态识别）；人离手机约 2–3 米，保证全身（含脚）在画面内；
+- 光线充足、背景干净（人后面不要站别人）；
+- 动作幅度不要超过照片里该部位能覆盖的范围；突然转 90° 侧身、完全背对镜头、手挡脸，2D 变形会明显穿帮（因为照片里没有背面/侧面的像素）。
+
+如果使用之前的 **PC 换脸版 KYC Face Studio**，上传图片的要求是另一套：正脸、清晰、单人、面部占画面比例大（≥512px）、无墨镜/口罩/强遮挡、表情自然、光线均匀；侧脸/暗光/小脸会掉效果。
+
+## 3. 它到底怎么实现“整个人都像上传的图”
+
+主代码在 `public/app.js`：
+
+1. **上传照片**：`ImageSegmenter`（MediaPipe Selfie Multiclass 256）把人物抠出来（去掉照片原来的背景），保留头发/皮肤/衣服等类别；`PoseLandmarker` 提取照片里人体的 33 个关键点（头、肩、肘、腕、胯、膝、踝、脚等）。如果照片缺少肩/胯/膝/踝/脚关键点，会提示照片不是完整全身。
+2. **实时摄像头**：`PoseLandmarker` 逐帧从摄像头画面提取真人的 33 个关键点。
+3. **姿态对齐**：用肩部中心+胯部中心做归一化，把真人骨架按真人躯干长度缩放到照片中躯干的尺度，平移对齐到照片里的身体位置；真人动作改变各关节相对位置，于是目标关键点跟着变。
+4. **2D 薄板样条（TPS）变形**：把照片里的 33 个身体关键点（源）映射到对齐后的目标关键点，求薄板样条场，对整张照片（带人物 alpha 蒙版）做反像素采样，逐帧渲染到 canvas。**输出像素全部来自上传照片**，所以发型、头饰、衣服、肤色、纹身、鞋子都是上传照片那个人的，不是生成新内容。
+5. 输出就是手机屏幕上的 `<canvas>`，不推流、不录屏、不上传到任何服务器（所有模型/推理都在手机浏览器本地；只有页面/模型文件 22 MB 从电脑经隧道下载一次）。
+
+## 4. 能做到什么、做不到什么（先看这里）
+
+**能做到：**
+- 全身站姿、重心移动、手臂抬高/放下、腿分开/并拢、躯干倾斜、歪头、下蹲等**关节点变化**会带着照片里的形象一起变形；
+- 外观（脸、头发、衣服、肤色、鞋）来自照片；背景被换成干净的深色渐变，所以视觉上就是“照片里的人动起来了”；
+- 在桌面 Chrome（RTX 3070 Ti，Wi-Fi 直连本地服务器）测得约 40 fps；手机帧率取决于机型/浏览器 GPU 支持，一般 10–30 fps。
+
+**做不到（单张图的物理极限）：**
+- 不是 3D 重建/生成模型，**没有真正的侧面/背面**：你一转身，照片没有那一面的像素，会拉花/穿帮；
+- 衣服/头发不会像 3D 建模那样真实垂坠、摆动；大动作会把衣服/肢体拉长变形；
+- **表情（眨眼、张嘴、微笑、挑眉）不会跟着变**：只做身体 33 点姿态变形，不能合成新的表情；脸部仅在头部位置/倾斜/大小变化时被一起扭曲；
+- 手部只有关键点级别的粗略运动（没有逐指跟踪），握拳/比手指可能不准；
+- 如果真人的站姿和照片里差异很大（比如照片是双手抱胸，真人张开双臂），拉伸会很明显；照片最好就是接近你要做的姿势；
+- 不能用于通过需要活体/随机动作/深度/遮挡检测的 KYC 人脸验证；这套是“头像镜子”演示，不是绕过风控的工具。
+
+## 5. 自己重新启动
+
+```powershell
+cd avatar_mirror
+# 1) 静态服务（已运行时可跳过）
+py -3 server.py 8088
+# 2) 新开一个终端，建立免费 HTTPS 隧道（需 OpenSSH 客户端）
+ssh -T -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -R0:localhost:8088 a.pinggy.io
+# 输出里找 https://xxxx.run.pinggy-free.link 之类地址；手机访问它，点 Enter site
+```
+
+同 Wi-Fi 局域网也可以直接用 `http://<电脑IP>:8088`，但浏览器摄像头要求 HTTPS（localhost 除外），所以手机请用上面的 HTTPS 隧道；或者用 Cloudflare/ngrok/localtunnel 等任意 HTTPS 反代到 8088。
+
+## 6. 文件
+
+| 文件 | 说明 |
+|---|---|
+| `public/index.html`、`styles.css`、`app.js` | 手机 PWA 全部源码（纯前端） |
+| `public/vendor/mediapipe/` | MediaPipe Tasks Vision 1.5.0 JS/WASM（本地托管） |
+| `public/models/pose_landmarker_lite.task` | 姿态 33 点模型（5.78 MB） |
+| `public/models/selfie_multiclass_256x256.tflite` | 人物多类抠像模型（16.37 MB） |
+| `public/manifest.webmanifest`、`icons/`、`sw.js` | PWA 安装清单/图标/Service Worker |
+| `server.py` | 静态文件服务器（8088） |
+| `cloudflared.exe`、`ssh` 隧道 | 外网 HTTPS 入口（当前用 Pinggy SSH，cloudflared 隧道本次 DNS 未生效） |
+| `test_assets/` | 测试用全身照、假摄像头 Y4M 视频 |
+| `pwa_exports/` | Playwright 截图（本机 Chrome 测试） |
+| `test_pwa.js`、`test_public.js`、`test_pinggy2.js` | 自动化测试脚本（Chrome 无头 + fake camera） |
+| `pwa_qr.png` | 当前公网链接二维码 |
+
+### 测试记录（本机 Chrome 无头 + fake camera 真实跑通）
+
+- 本地 `http://127.0.0.1:8088`：模型加载 OK，上传 800×1200 全身照 → “照片已就绪（全身 ✓）”，点开始 → “运行中 · 全身已识别 · 形象会跟着你动”，FPS 40，canvas opaque 41,852 像素。
+- 公网 Pinggy 链接（经 Caution 页点 Enter site）：同样全流程通过，状态、FPS、上传、换装渲染都正常。
+- 没有在真实手机上做机型实测（本机没有连接手机/ADB）；如果手机浏览器不支持 WASM/GPU，会自动退 CPU，可能较慢。
